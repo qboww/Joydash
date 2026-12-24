@@ -11,7 +11,7 @@ Joydash is a React-based Firefox home-page extension for bookmarks, recent histo
 - Browse preview rows from all bookmarked sites or focus on one site at a time.
 - Rotate two random saved posters with smooth transitions, hover feedback, and short back/forward history; play muted direct clips when available and reduced motion is off.
 - Save video previews from dashboard sections into Watch later or custom playlists.
-- Start the dashboard covered on its first opening each Firefox session when discreet mode is enabled.
+- When discreet mode is enabled, automatically cover Joydash when Firefox loses focus or is minimized, and start the dashboard covered on its first opening each Firefox session.
 - See video previews and open recent pages from the history panel.
 - Keep favorite bookmarks in a compact, scrollable shelf.
 - Cache history and preview data locally in Firefox.
@@ -39,6 +39,8 @@ Node.js 20.19 or later and Firefox 140 or later are required.
 Temporary add-ons are removed when Firefox closes. Install a signed add-on to keep Joydash installed across restarts. Joydash sets the home page; it does not replace new tabs.
 
 To create the Mozilla Add-ons upload package, run `npm run package:amo` and upload the generated ZIP from `web-ext-artifacts/public/`. This uses Mozilla's `web-ext` packager; do not create the upload ZIP with Windows `Compress-Archive`, which may put backslashes in ZIP paths that AMO rejects.
+
+See [CHANGELOG.md](CHANGELOG.md) for release notes.
 
 ## Use Joydash in Firefox for Android
 

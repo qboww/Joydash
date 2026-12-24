@@ -69,9 +69,22 @@ if (!globalThis.__joydashHomeButtonInstalled) {
       cursor: progress;
     }
 
+    .discreet-cover > .button-stack {
+      position: fixed;
+      right: 16px;
+      bottom: 16px;
+      z-index: 2147483647;
+      width: 42px;
+    }
+
     .discreet-cover {
       box-sizing: border-box;
-      min-height: 100vh;
+      width: 100vw;
+      height: 100vh;
+      max-width: none;
+      max-height: none;
+      margin: 0;
+      border: 0;
       padding: 24px;
       display: grid;
       place-items: center;
@@ -81,6 +94,10 @@ if (!globalThis.__joydashHomeButtonInstalled) {
       background: #080808;
       color: #f7f0eb;
       font-family: Roboto, "Segoe UI", Arial, sans-serif;
+    }
+
+    .discreet-cover::backdrop {
+      background: transparent;
     }
 
     .discreet-cover[hidden] {
@@ -97,15 +114,6 @@ if (!globalThis.__joydashHomeButtonInstalled) {
       text-align: center;
     }
 
-    .discreet-cover .eyebrow {
-      margin: 0 0 7px;
-      color: #c99c72;
-      font-size: 9px;
-      font-weight: 700;
-      letter-spacing: 0.24em;
-      text-transform: uppercase;
-    }
-
     .discreet-cover-panel h1 {
       margin: 0;
       font-size: clamp(24px, 5vw, 34px);
@@ -114,7 +122,7 @@ if (!globalThis.__joydashHomeButtonInstalled) {
     }
 
     .discreet-cover-panel > p:not(.eyebrow) {
-      margin: 10px 0 18px;
+      margin: 10px 0 0;
       color: #8b9099;
       font-size: 12px;
       line-height: 1.5;
@@ -162,6 +170,20 @@ if (!globalThis.__joydashHomeButtonInstalled) {
   buttonStack.append(coverButton, button);
 
   const { element: coverScreen } = globalThis.JoydashDiscreetCover.create(document);
+  let startupVeil = globalThis.__joydashFavoritePageStartupVeil ?? null;
+  let pageStateKnown = false;
+
+  function removeStartupVeilIfResolved() {
+    if (!pageStateKnown ||
+        (isFavoritePage &&
+         discreetModeEnabled &&
+         discreetModeContext !== "both" &&
+         !fullscreenStateKnown)) {
+      return;
+    }
+    startupVeil?.remove();
+    startupVeil = null;
+  }
 
   let homeButtonEnabled = false;
   let isFullscreen = false;
@@ -179,29 +201,74 @@ if (!globalThis.__joydashHomeButtonInstalled) {
     discreetCoverActive &&
     isDiscreetModeContextActive();
   const coveredPageTitle = "Joydash";
+  const coveredFaviconUrl = browser.runtime.getURL("icons/homeboard-32.png");
   let originalPageTitle = null;
+  const originalFaviconHrefs = new Map();
+  const insertedFaviconLinks = new Set();
   let pageTitleObserver = null;
+  const updateFavicon = (covered) => {
+    if (!document.head) {
+      return;
+    }
+    if (covered) {
+      let faviconLinks = [...document.head.querySelectorAll('link[rel~="icon"]')];
+      if (faviconLinks.length === 0) {
+        const insertedFavicon = document.createElement("link");
+        insertedFavicon.rel = "icon";
+        originalFaviconHrefs.set(insertedFavicon, null);
+        insertedFaviconLinks.add(insertedFavicon);
+        document.head.append(insertedFavicon);
+        faviconLinks = [insertedFavicon];
+      }
+      for (const link of faviconLinks) {
+        if (!originalFaviconHrefs.has(link)) {
+          originalFaviconHrefs.set(link, link.getAttribute("href"));
+        }
+        if (link.href !== coveredFaviconUrl) {
+          link.href = coveredFaviconUrl;
+        }
+      }
+      return;
+    }
+    for (const [link, originalHref] of originalFaviconHrefs) {
+      if (insertedFaviconLinks.has(link)) {
+        link.remove();
+      } else if (originalHref === null) {
+        link.removeAttribute("href");
+      } else {
+        link.setAttribute("href", originalHref);
+      }
+    }
+    originalFaviconHrefs.clear();
+    insertedFaviconLinks.clear();
+  };
   const updatePageTitle = (covered) => {
     if (covered) {
       if (!pageTitleObserver) {
         originalPageTitle = document.title;
         pageTitleObserver = new MutationObserver(() => {
-          if (!shouldShowDiscreetCover() || document.title === coveredPageTitle) {
+          if (!shouldShowDiscreetCover()) {
             return;
           }
-          originalPageTitle = document.title;
-          document.title = coveredPageTitle;
+          if (document.title !== coveredPageTitle) {
+            originalPageTitle = document.title;
+            document.title = coveredPageTitle;
+          }
+          updateFavicon(true);
         });
         pageTitleObserver.observe(document.head, {
           childList: true,
           characterData: true,
-          subtree: true
+          subtree: true,
+          attributes: true,
+          attributeFilter: ["href", "rel"]
         });
       }
       if (document.title !== coveredPageTitle) {
         originalPageTitle = document.title;
         document.title = coveredPageTitle;
       }
+      updateFavicon(true);
       return;
     }
     if (!pageTitleObserver) {
@@ -213,7 +280,9 @@ if (!globalThis.__joydashHomeButtonInstalled) {
       document.title = originalPageTitle;
     }
     originalPageTitle = null;
+    updateFavicon(false);
   };
+  let fullscreenExitPending = false;
   const updateHomeButtonVisibility = () => {
     const showHomeActions = homeButtonEnabled && isFullscreen && !document.fullscreenElement;
     const showCoverAction = isFavoritePage &&
@@ -228,12 +297,40 @@ if (!globalThis.__joydashHomeButtonInstalled) {
       "aria-label",
       showDiscreetCover ? "Reveal this favorite page" : "Cover this favorite page"
     );
-    coverScreen.hidden = !showDiscreetCover;
+    if (showDiscreetCover) {
+      if (document.fullscreenElement && !fullscreenExitPending) {
+        fullscreenExitPending = true;
+        document.exitFullscreen().catch((error) => {
+          console.error("Could not exit page fullscreen before covering it.", error);
+        }).finally(() => {
+          fullscreenExitPending = false;
+        });
+      }
+      if (buttonStack.parentNode !== coverScreen) {
+        coverScreen.append(buttonStack);
+      }
+      coverScreen.hidden = false;
+      if (!coverScreen.open && coverScreen.isConnected) {
+        coverScreen.showModal();
+      }
+    } else {
+      if (coverScreen.open) {
+        coverScreen.close();
+      }
+      if (buttonStack.parentNode !== shadowRoot) {
+        shadowRoot.append(buttonStack);
+      }
+      coverScreen.hidden = true;
+    }
     updatePageTitle(showDiscreetCover);
   };
   let fullscreenPortConnected = true;
   const fullscreenPort = browser.runtime.connect({ name: "joydash-home-button" });
   fullscreenPort.onMessage.addListener((message) => {
+    if (message?.type === "joydash:cover-if-backgrounded") {
+      coverFavoritePageWhenBackgrounded();
+      return;
+    }
     if (message?.type === "joydash:page-state") {
       const wasCovered = shouldShowDiscreetCover();
       isFavoritePage = message.favorite === true;
@@ -242,10 +339,19 @@ if (!globalThis.__joydashHomeButtonInstalled) {
         ? message.discreetModeContext
         : "both";
       discreetCoverActive = message.covered === true;
+      pageStateKnown = true;
       updateHomeButtonVisibility();
+      removeStartupVeilIfResolved();
       if (shouldShowDiscreetCover() && !wasCovered) {
         coverScreen.focus();
       }
+      return;
+    }
+    if (message?.type === "joydash:page-state-error") {
+      console.error("Could not determine whether this is a Joydash favorite page:", message.message);
+      pageStateKnown = true;
+      startupVeil?.remove();
+      startupVeil = null;
       return;
     }
     if (message?.type === "joydash:cover-error") {
@@ -259,16 +365,78 @@ if (!globalThis.__joydashHomeButtonInstalled) {
     isFullscreen = message.fullscreen === true;
     fullscreenStateKnown = true;
     updateHomeButtonVisibility();
+    removeStartupVeilIfResolved();
     if (shouldShowDiscreetCover() && !wasCovered) {
       coverScreen.focus();
     }
   });
   document.addEventListener("fullscreenchange", updateHomeButtonVisibility);
+  let lastActivityReportAt = 0;
+  const reportActivity = (event) => {
+    if (!event.isTrusted) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastActivityReportAt < 1_000) {
+      return;
+    }
+    lastActivityReportAt = now;
+    fullscreenPort.postMessage({ type: "joydash:activity" });
+  };
+  const reportMediaState = () => {
+    const playing = [...document.querySelectorAll("video, audio")].some((media) =>
+      !media.paused && !media.ended
+    );
+    fullscreenPort.postMessage({
+      type: "joydash:media-state",
+      playing
+    });
+  };
+  for (const eventName of ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"]) {
+    document.addEventListener(eventName, reportActivity, true);
+  }
+  for (const eventName of ["play", "playing", "pause", "ended"]) {
+    document.addEventListener(eventName, reportMediaState, true);
+  }
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", reportMediaState, { once: true });
+  } else {
+    reportMediaState();
+  }
+  function coverFavoritePageWhenBackgrounded() {
+    if (!isFavoritePage ||
+        !discreetModeEnabled ||
+        !isDiscreetModeContextActive() ||
+        discreetCoverActive) {
+      return;
+    }
+    discreetCoverActive = true;
+    updateHomeButtonVisibility();
+    fullscreenPort.postMessage({ type: "joydash:cover-favorite-page" });
+  }
+  window.addEventListener("blur", coverFavoritePageWhenBackgrounded);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      coverFavoritePageWhenBackgrounded();
+    }
+  });
+  document.addEventListener("DOMContentLoaded", () => {
+    if (shouldShowDiscreetCover()) {
+      updateHomeButtonVisibility();
+    }
+  }, { once: true });
   fullscreenPort.onDisconnect.addListener(() => {
     fullscreenPortConnected = false;
     isFullscreen = false;
     fullscreenStateKnown = false;
+    discreetCoverActive = false;
     updateHomeButtonVisibility();
+    host.remove();
+    if (startupVeil) {
+      console.error("Joydash disconnected before it could verify this page.");
+      startupVeil.remove();
+      startupVeil = null;
+    }
   });
   window.addEventListener("resize", () => {
     if (fullscreenPortConnected) {

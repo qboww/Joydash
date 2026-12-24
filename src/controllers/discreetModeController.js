@@ -6,6 +6,9 @@ export function createDiscreetModeController({
   toggleButton,
   enabledCheckbox,
   favoritePagesCheckbox,
+  autoMuteCheckbox,
+  autoCoverTimeoutSelect,
+  pauseAutoCoverCheckbox,
   contextSelect,
   cover,
   status,
@@ -15,6 +18,9 @@ export function createDiscreetModeController({
 }) {
   let enabled = true;
   let favoritePagesEnabled = true;
+  let autoMuteEnabled = true;
+  let autoCoverAfterMinutes = 15;
+  let pauseAutoCoverDuringMedia = false;
   let context = "both";
   let coverActive = false;
   let initialized = false;
@@ -35,6 +41,20 @@ export function createDiscreetModeController({
     return enabled && coverActive && isContextActive();
   }
 
+  function setCoverVisible(visible) {
+    if (visible) {
+      cover.hidden = false;
+      if (!cover.open && cover.isConnected) {
+        cover.showModal();
+      }
+      return;
+    }
+    if (cover.open) {
+      cover.close();
+    }
+    cover.hidden = true;
+  }
+
   function updateUI() {
     const coverVisible = isCoverVisible();
     const contextActive = isContextActive();
@@ -42,15 +62,18 @@ export function createDiscreetModeController({
       !contextActive ||
       (context !== "both" && !fullscreenStateKnown);
     toggleButton.setAttribute("aria-pressed", String(coverVisible));
-    cover.hidden = !coverVisible;
+    setCoverVisible(coverVisible);
     enabledCheckbox.checked = enabled;
+    autoMuteCheckbox.checked = autoMuteEnabled;
+    autoCoverTimeoutSelect.value = String(autoCoverAfterMinutes);
+    pauseAutoCoverCheckbox.checked = pauseAutoCoverDuringMedia;
     contextSelect.value = context;
     dashboardPage.inert = coverVisible;
     historyHoverPreview.inert = coverVisible;
     status.textContent = coverVisible
       ? "Press Escape to reveal Joydash."
       : "";
-    if (coverVisible) {
+    if (coverVisible && !document.hidden) {
       cover.focus();
     }
     onCoverChange();
@@ -110,23 +133,54 @@ export function createDiscreetModeController({
     favoritePagesEnabled = value;
   }
 
+  async function setAutoMuteEnabled(value) {
+    await browser.storage.local.set({ autoMuteOnBlur: value });
+    autoMuteEnabled = value;
+  }
+
+  async function setAutoCoverAfterMinutes(value) {
+    if (![0, 1, 3, 5, 10, 15].includes(value)) {
+      throw new Error("Choose Off or an inactivity timeout from 1 to 15 minutes.");
+    }
+    await browser.storage.local.set({ autoCoverAfterMinutes: value });
+    autoCoverAfterMinutes = value;
+  }
+
+  async function setPauseAutoCoverDuringMedia(value) {
+    await browser.storage.local.set({ pauseAutoCoverDuringMedia: value });
+    pauseAutoCoverDuringMedia = value;
+  }
+
   async function initialize() {
     const [preferences, session] = await Promise.all([
       browser.storage.local.get([
         "discreetModeEnabled",
         "showHomeButton",
         "coverFavoritePagesEnabled",
+        "autoMuteOnBlur",
+        "autoCoverAfterMinutes",
+        "pauseAutoCoverDuringMedia",
         "discreetModeContext"
       ]),
       browser.storage.session.get(["discreetCoverActive", "discreetModeInitialized"])
     ]);
     enabled = preferences.discreetModeEnabled !== false;
     favoritePagesEnabled = preferences.coverFavoritePagesEnabled !== false;
+    autoMuteEnabled = preferences.autoMuteOnBlur !== false;
+    autoCoverAfterMinutes = [0, 1, 3, 5, 10, 15].includes(
+      preferences.autoCoverAfterMinutes
+    )
+      ? preferences.autoCoverAfterMinutes
+      : 15;
+    pauseAutoCoverDuringMedia = preferences.pauseAutoCoverDuringMedia === true;
     context = ["both", "fullscreen", "windowed"].includes(preferences.discreetModeContext)
       ? preferences.discreetModeContext
       : "both";
     homeButtonCheckbox.checked = preferences.showHomeButton !== false;
     favoritePagesCheckbox.checked = favoritePagesEnabled;
+    autoMuteCheckbox.checked = autoMuteEnabled;
+    autoCoverTimeoutSelect.value = String(autoCoverAfterMinutes);
+    pauseAutoCoverCheckbox.checked = pauseAutoCoverDuringMedia;
     if (session.discreetModeInitialized === true) {
       coverActive = enabled && session.discreetCoverActive === true;
     } else {
@@ -150,6 +204,10 @@ export function createDiscreetModeController({
   }
 
   dashboardPagePort.onMessage.addListener((message) => {
+    if (message?.type === "joydash:cover-if-backgrounded") {
+      coverWhenBackgrounded();
+      return;
+    }
     if (message?.type !== "joydash:fullscreen-state") {
       return;
     }
@@ -181,6 +239,22 @@ export function createDiscreetModeController({
         favoritePagesEnabled = changes.coverFavoritePagesEnabled.newValue !== false;
         favoritePagesCheckbox.checked = favoritePagesEnabled;
       }
+      if (changes.autoMuteOnBlur && initialized) {
+        autoMuteEnabled = changes.autoMuteOnBlur.newValue !== false;
+        autoMuteCheckbox.checked = autoMuteEnabled;
+      }
+      if (changes.autoCoverAfterMinutes && initialized) {
+        const value = changes.autoCoverAfterMinutes.newValue;
+        autoCoverAfterMinutes = [0, 1, 3, 5, 10, 15].includes(value)
+          ? value
+          : 15;
+        autoCoverTimeoutSelect.value = String(autoCoverAfterMinutes);
+      }
+      if (changes.pauseAutoCoverDuringMedia && initialized) {
+        pauseAutoCoverDuringMedia =
+          changes.pauseAutoCoverDuringMedia.newValue === true;
+        pauseAutoCoverCheckbox.checked = pauseAutoCoverDuringMedia;
+      }
       return;
     }
     if (area !== "session" ||
@@ -197,6 +271,35 @@ export function createDiscreetModeController({
       toggleButton.focus();
     }
   });
+
+  let lastActivityReportAt = 0;
+  const reportActivity = (event) => {
+    if (!event.isTrusted) {
+      return;
+    }
+    const now = Date.now();
+    if (now - lastActivityReportAt < 1_000) {
+      return;
+    }
+    lastActivityReportAt = now;
+    dashboardPagePort.postMessage({ type: "joydash:activity" });
+  };
+  const reportMediaState = () => {
+    const playing = [...document.querySelectorAll("video, audio")].some((media) =>
+      !media.paused && !media.ended
+    );
+    dashboardPagePort.postMessage({
+      type: "joydash:media-state",
+      playing
+    });
+  };
+  for (const eventName of ["pointerdown", "pointermove", "keydown", "wheel", "touchstart"]) {
+    document.addEventListener(eventName, reportActivity, true);
+  }
+  for (const eventName of ["play", "playing", "pause", "ended"]) {
+    document.addEventListener(eventName, reportMediaState, true);
+  }
+  reportMediaState();
 
   document.addEventListener("keydown", (event) => {
     if (!isCoverVisible()) {
@@ -216,6 +319,30 @@ export function createDiscreetModeController({
   document.addEventListener("focusin", (event) => {
     if (isCoverVisible() && !event.composedPath().includes(cover)) {
       cover.focus();
+    }
+  });
+
+  function coverWhenBackgrounded() {
+    if (!initialized ||
+        !enabled ||
+        (context !== "both" && !fullscreenStateKnown) ||
+        !isContextActive() ||
+        coverActive) {
+      return;
+    }
+    coverActive = true;
+    updateUI();
+    browser.storage.session.set({ discreetCoverActive: true }).catch((error) => {
+      coverActive = false;
+      updateUI();
+      status.textContent = `Could not cover Joydash: ${error.message}`;
+    });
+  }
+
+  window.addEventListener("blur", coverWhenBackgrounded);
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      coverWhenBackgrounded();
     }
   });
 
@@ -252,6 +379,42 @@ export function createDiscreetModeController({
       historyStatus.textContent = `Could not update favorite-page cover setting: ${error.message}`;
     } finally {
       favoritePagesCheckbox.disabled = false;
+    }
+  });
+
+  autoMuteCheckbox.addEventListener("change", async () => {
+    autoMuteCheckbox.disabled = true;
+    try {
+      await setAutoMuteEnabled(autoMuteCheckbox.checked);
+    } catch (error) {
+      autoMuteCheckbox.checked = autoMuteEnabled;
+      historyStatus.textContent = `Could not update automatic tab muting: ${error.message}`;
+    } finally {
+      autoMuteCheckbox.disabled = false;
+    }
+  });
+
+  autoCoverTimeoutSelect.addEventListener("change", async () => {
+    autoCoverTimeoutSelect.disabled = true;
+    try {
+      await setAutoCoverAfterMinutes(Number(autoCoverTimeoutSelect.value));
+    } catch (error) {
+      autoCoverTimeoutSelect.value = String(autoCoverAfterMinutes);
+      historyStatus.textContent = `Could not update the inactivity timeout: ${error.message}`;
+    } finally {
+      autoCoverTimeoutSelect.disabled = false;
+    }
+  });
+
+  pauseAutoCoverCheckbox.addEventListener("change", async () => {
+    pauseAutoCoverCheckbox.disabled = true;
+    try {
+      await setPauseAutoCoverDuringMedia(pauseAutoCoverCheckbox.checked);
+    } catch (error) {
+      pauseAutoCoverCheckbox.checked = pauseAutoCoverDuringMedia;
+      historyStatus.textContent = `Could not update the media inactivity setting: ${error.message}`;
+    } finally {
+      pauseAutoCoverCheckbox.disabled = false;
     }
   });
 

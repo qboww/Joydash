@@ -37,7 +37,7 @@ export default function DashboardHeader() {
               <span>Show floating Home button</span>
             </label>
             <p className="dashboard-settings-description">
-              With Allow all sites enabled, the Home button appears only in F11 full-screen mode. Covering favorite pages also requires Allow all sites.
+              Allow all sites enables the F11 Home button and favorite-page covers. Reload already-open favorite tabs after granting access.
             </p>
             <details id="discreet-mode-settings" className="discreet-mode-settings">
               <summary className="text-button">Discreet settings</summary>
@@ -50,6 +50,25 @@ export default function DashboardHeader() {
                   <input id="cover-favorite-pages-enabled" type="checkbox" defaultChecked />
                   <span>Cover favorite website pages too</span>
                 </label>
+                <label>
+                  <input id="auto-mute-background-tabs" type="checkbox" defaultChecked />
+                  <span>Mute tabs while Firefox is in the background</span>
+                </label>
+                <label className="discreet-mode-context-picker">
+                  <span>Auto-cover after inactivity</span>
+                  <select id="auto-cover-after-minutes" defaultValue="15">
+                    <option value="0">Off</option>
+                    <option value="1">1 minute</option>
+                    <option value="3">3 minutes</option>
+                    <option value="5">5 minutes</option>
+                    <option value="10">10 minutes</option>
+                    <option value="15">15 minutes</option>
+                  </select>
+                </label>
+                <label>
+                  <input id="pause-auto-cover-during-media" type="checkbox" />
+                  <span>Pause auto-cover while a video or audio is playing</span>
+                </label>
                 <label className="discreet-mode-context-picker">
                   <span>Apply discreet mode in</span>
                   <select id="discreet-mode-context">
@@ -58,9 +77,6 @@ export default function DashboardHeader() {
                     <option value="windowed">Windowed mode only</option>
                   </select>
                 </label>
-                <p>
-                  Joydash opens covered the first time it loads each Firefox session. The cover and favorite-page controls are active only in the selected window mode. Reveal it to use the dashboard; it stays revealed until Firefox closes.
-                </p>
               </div>
             </details>
             <button

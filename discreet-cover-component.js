@@ -1,6 +1,6 @@
 (function installJoydashDiscreetCover(global) {
   function create(document) {
-    const element = document.createElement("div");
+    const element = document.createElement("dialog");
     element.id = "discreet-cover";
     element.className = "discreet-cover";
     element.setAttribute("role", "dialog");
@@ -10,10 +10,6 @@
 
     const panel = document.createElement("div");
     panel.className = "discreet-cover-panel";
-
-    const eyebrow = document.createElement("p");
-    eyebrow.className = "eyebrow";
-    eyebrow.textContent = "PRIVATE SPACE";
 
     const heading = document.createElement("h1");
     heading.id = "discreet-cover-heading";
@@ -25,7 +21,7 @@
     status.setAttribute("aria-live", "polite");
     status.textContent = "Press Escape to reveal Joydash.";
 
-    panel.append(eyebrow, heading, status);
+    panel.append(heading, status);
     element.append(panel);
     return { element, status };
   }

@@ -11,7 +11,12 @@ function copyExtensionRuntimeFiles() {
     name: "copy-extension-runtime-files",
     closeBundle() {
       const outputDirectory = resolve(projectRoot, "dist");
-      for (const file of ["background.js", "home-button.js", "favicon.ico"]) {
+      for (const file of [
+        "background.js",
+        "home-button.js",
+        "favorite-page-cover-boot.js",
+        "favicon.ico"
+      ]) {
         copyFileSync(resolve(projectRoot, file), resolve(outputDirectory, file));
       }
       copyFileSync(

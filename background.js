@@ -1,4 +1,5 @@
 let homeButtonRegistration = null;
+let homeButtonRegistrationBootVeilEnabled = false;
 let homeButtonRegistrationUpdate = Promise.resolve();
 const dashboardHomeTabs = new Map();
 const dashboardPagePorts = new Set();
@@ -8,6 +9,15 @@ const dashboardHomePage = browser.runtime.getManifest().chrome_settings_override
 const dashboardHomeUrl = browser.runtime.getURL(dashboardHomePage);
 let discreetStateInitialization;
 let favoriteHostsRefreshTimer;
+let lastFocusedWindowId = null;
+let lastFocusedWindowFullscreen = null;
+let firefoxIsBackgrounded = false;
+let automaticTabMuteUpdate = Promise.resolve();
+const backgroundMutedTabs = new Map();
+let autoCoverTimer = null;
+let autoCoverScheduleVersion = 0;
+let lastUserActivityAt = Date.now();
+const mediaPlayingPorts = new Set();
 
 async function getDiscreetState() {
   const preferences = await browser.storage.local.get([
@@ -168,18 +178,32 @@ async function updateHomeButtonRegistration() {
     (preferences.showHomeButton !== false ||
       (preferences.coverFavoritePagesEnabled !== false &&
        preferences.discreetModeEnabled !== false));
+  const shouldUseStartupVeil = preferences.coverFavoritePagesEnabled !== false &&
+    preferences.discreetModeEnabled !== false;
+  if (shouldRegister &&
+      homeButtonRegistration &&
+      homeButtonRegistrationBootVeilEnabled !== shouldUseStartupVeil) {
+    const registration = homeButtonRegistration;
+    homeButtonRegistration = null;
+    homeButtonRegistrationBootVeilEnabled = false;
+    await registration.unregister();
+  }
   if (shouldRegister && !homeButtonRegistration) {
+    const scripts = [{ file: "discreet-cover-component.js" }];
+    if (shouldUseStartupVeil) {
+      scripts.push({ file: "favorite-page-cover-boot.js" });
+    }
+    scripts.push({ file: "home-button.js" });
     homeButtonRegistration = await browser.contentScripts.register({
       matches: ["http://*/*", "https://*/*"],
-      js: [
-        { file: "discreet-cover-component.js" },
-        { file: "home-button.js" }
-      ],
+      js: scripts,
       runAt: "document_start"
     });
+    homeButtonRegistrationBootVeilEnabled = shouldUseStartupVeil;
   } else if (!shouldRegister && homeButtonRegistration) {
     const registration = homeButtonRegistration;
     homeButtonRegistration = null;
+    homeButtonRegistrationBootVeilEnabled = false;
     await registration.unregister();
   }
 }
@@ -242,6 +266,209 @@ function updateDashboardPagePortFullscreenState(port, currentWindow) {
   });
 }
 
+function updateLastFocusedWindowState(browserWindow) {
+  if (browserWindow.id !== lastFocusedWindowId ||
+      browserWindow.state === "minimized") {
+    return;
+  }
+  lastFocusedWindowFullscreen = browserWindow.state === "fullscreen";
+}
+
+function rememberFocusedWindow(windowId) {
+  lastFocusedWindowId = windowId;
+  lastFocusedWindowFullscreen = null;
+  browser.windows.get(windowId).then((browserWindow) => {
+    updateLastFocusedWindowState(browserWindow);
+  }).catch((error) => {
+    console.error("Could not check the focused Firefox window:", error);
+  });
+}
+
+function notifyConnectedPagesToCover() {
+  for (const port of homeButtonPorts) {
+    try {
+      port.postMessage({ type: "joydash:cover-if-backgrounded" });
+    } catch (error) {
+      console.error("Could not notify a favorite page to cover:", error);
+    }
+  }
+  for (const port of dashboardPagePorts) {
+    try {
+      port.postMessage({ type: "joydash:cover-if-backgrounded" });
+    } catch (error) {
+      console.error("Could not notify a Joydash page to cover:", error);
+    }
+  }
+}
+
+async function coverWhenFirefoxIsBackgrounded() {
+  notifyConnectedPagesToCover();
+  if (lastFocusedWindowFullscreen === null &&
+      typeof lastFocusedWindowId === "number") {
+    const browserWindow = await browser.windows.get(lastFocusedWindowId);
+    updateLastFocusedWindowState(browserWindow);
+  }
+  const preferences = await browser.storage.local.get([
+    "discreetModeEnabled",
+    "discreetModeContext"
+  ]);
+  if (preferences.discreetModeEnabled === false ||
+      (preferences.discreetModeContext === "fullscreen" &&
+       lastFocusedWindowFullscreen !== true) ||
+      (preferences.discreetModeContext === "windowed" &&
+       lastFocusedWindowFullscreen !== false)) {
+    return;
+  }
+  await browser.storage.session.set({
+    discreetCoverActive: true,
+    discreetModeInitialized: true
+  });
+}
+
+async function updateAutomaticTabMute() {
+  const preferences = await browser.storage.local.get("autoMuteOnBlur");
+  if (firefoxIsBackgrounded && preferences.autoMuteOnBlur !== false) {
+    const tabs = await browser.tabs.query({});
+    await Promise.all(tabs.map(async (tab) => {
+      if (typeof tab.id !== "number" ||
+          tab.mutedInfo?.muted === true) {
+        return;
+      }
+      backgroundMutedTabs.set(tab.id, false);
+      try {
+        await browser.tabs.update(tab.id, { muted: true });
+      } catch (error) {
+        backgroundMutedTabs.delete(tab.id);
+        console.error(`Could not mute Firefox tab ${tab.id}:`, error);
+      }
+    }));
+    return;
+  }
+  const tabsToRestore = [...backgroundMutedTabs.keys()];
+  backgroundMutedTabs.clear();
+  await Promise.all(tabsToRestore.map(async (tabId) => {
+    try {
+      const tab = await browser.tabs.get(tabId);
+      if (tab.mutedInfo?.muted === true &&
+          tab.mutedInfo.extensionId === browser.runtime.id) {
+        await browser.tabs.update(tabId, { muted: false });
+      }
+    } catch (error) {
+      console.error(`Could not restore the mute state for Firefox tab ${tabId}:`, error);
+    }
+  }));
+}
+
+function scheduleAutomaticTabMuteUpdate() {
+  automaticTabMuteUpdate = automaticTabMuteUpdate
+    .then(updateAutomaticTabMute)
+    .catch((error) => {
+      console.error("Could not update automatic tab muting:", error);
+    });
+}
+
+function scheduleAutoCover() {
+  clearTimeout(autoCoverTimer);
+  autoCoverTimer = null;
+  const scheduleVersion = ++autoCoverScheduleVersion;
+  if (firefoxIsBackgrounded) {
+    return;
+  }
+  Promise.all([
+    browser.storage.local.get([
+      "discreetModeEnabled",
+      "autoCoverAfterMinutes",
+      "pauseAutoCoverDuringMedia"
+    ]),
+    browser.storage.session.get("discreetCoverActive")
+  ]).then(([preferences, session]) => {
+    if (scheduleVersion !== autoCoverScheduleVersion ||
+        firefoxIsBackgrounded ||
+        preferences.discreetModeEnabled === false ||
+        session.discreetCoverActive === true ||
+        (mediaPlayingPorts.size > 0 && preferences.pauseAutoCoverDuringMedia === true) ||
+        (homeButtonPorts.size === 0 && dashboardPagePorts.size === 0)) {
+      return;
+    }
+    const minutes = [0, 1, 3, 5, 10, 15].includes(preferences.autoCoverAfterMinutes)
+      ? preferences.autoCoverAfterMinutes
+      : 15;
+    if (minutes === 0) {
+      return;
+    }
+    const remaining = minutes * 60_000 - (Date.now() - lastUserActivityAt);
+    autoCoverTimer = setTimeout(() => {
+      autoCoverTimer = null;
+      if (scheduleVersion === autoCoverScheduleVersion) {
+        coverAfterInactivity().catch((error) => {
+          console.error("Could not cover Joydash after inactivity:", error);
+        });
+      }
+    }, Math.max(0, remaining));
+  }).catch((error) => {
+    console.error("Could not schedule Joydash auto-cover:", error);
+  });
+}
+
+function recordUserActivity() {
+  lastUserActivityAt = Date.now();
+  scheduleAutoCover();
+}
+
+function updateMediaPlayback(port, playing) {
+  const wasPlaying = mediaPlayingPorts.has(port);
+  if (playing) {
+    mediaPlayingPorts.add(port);
+  } else {
+    mediaPlayingPorts.delete(port);
+  }
+  if (wasPlaying !== playing) {
+    lastUserActivityAt = Date.now();
+    scheduleAutoCover();
+  }
+}
+
+async function coverAfterInactivity() {
+  const [preferences, session] = await Promise.all([
+    browser.storage.local.get([
+      "discreetModeEnabled",
+      "discreetModeContext",
+      "autoCoverAfterMinutes",
+      "pauseAutoCoverDuringMedia"
+    ]),
+    browser.storage.session.get("discreetCoverActive")
+  ]);
+  const minutes = [0, 1, 3, 5, 10, 15].includes(preferences.autoCoverAfterMinutes)
+    ? preferences.autoCoverAfterMinutes
+    : 15;
+  if (firefoxIsBackgrounded ||
+      preferences.discreetModeEnabled === false ||
+      session.discreetCoverActive === true ||
+      minutes === 0 ||
+      (preferences.pauseAutoCoverDuringMedia === true &&
+       mediaPlayingPorts.size > 0) ||
+      (homeButtonPorts.size === 0 && dashboardPagePorts.size === 0) ||
+      Date.now() - lastUserActivityAt < minutes * 60_000) {
+    scheduleAutoCover();
+    return;
+  }
+  if (preferences.discreetModeContext === "fullscreen" &&
+      lastFocusedWindowFullscreen !== true) {
+    scheduleAutoCover();
+    return;
+  }
+  if (preferences.discreetModeContext === "windowed" &&
+      lastFocusedWindowFullscreen !== false) {
+    scheduleAutoCover();
+    return;
+  }
+  notifyConnectedPagesToCover();
+  await browser.storage.session.set({
+    discreetCoverActive: true,
+    discreetModeInitialized: true
+  });
+}
+
 browser.permissions.onAdded.addListener(refreshHomeButtonRegistration);
 browser.permissions.onRemoved.addListener(refreshHomeButtonRegistration);
 browser.storage.onChanged.addListener((changes, area) => {
@@ -259,9 +486,45 @@ browser.storage.onChanged.addListener((changes, area) => {
        changes.bookmarkFolderId)) {
     scheduleHomeButtonPortStateUpdate();
   }
+  if (area === "local" && changes.autoMuteOnBlur) {
+    scheduleAutomaticTabMuteUpdate();
+  }
+  if (area === "local" &&
+      (changes.autoCoverAfterMinutes ||
+       changes.pauseAutoCoverDuringMedia ||
+       changes.discreetModeEnabled)) {
+    lastUserActivityAt = Date.now();
+    scheduleAutoCover();
+  }
   if (area === "session" &&
       (changes.discreetCoverActive || changes.discreetModeInitialized)) {
     scheduleHomeButtonPortStateUpdate();
+    if (changes.discreetCoverActive) {
+      if (changes.discreetCoverActive.newValue === false) {
+        lastUserActivityAt = Date.now();
+      }
+      scheduleAutoCover();
+    }
+  }
+});
+browser.tabs.onUpdated.addListener((tabId, changeInfo) => {
+  if (changeInfo.status === "loading") {
+    recordUserActivity();
+  }
+  if (backgroundMutedTabs.has(tabId) &&
+      changeInfo.mutedInfo &&
+      changeInfo.mutedInfo.extensionId !== browser.runtime.id) {
+    backgroundMutedTabs.delete(tabId);
+  }
+});
+browser.tabs.onRemoved.addListener((tabId) => {
+  backgroundMutedTabs.delete(tabId);
+});
+browser.tabs.onActivated.addListener(recordUserActivity);
+browser.tabs.onCreated.addListener(() => {
+  recordUserActivity();
+  if (firefoxIsBackgrounded) {
+    scheduleAutomaticTabMuteUpdate();
   }
 });
 browser.runtime.onConnect.addListener((port) => {
@@ -270,11 +533,28 @@ browser.runtime.onConnect.addListener((port) => {
       return;
     }
     homeButtonPorts.add(port);
+    recordUserActivity();
     updateHomeButtonPortFullscreenState(port);
     updateHomeButtonPortStates().catch((error) => {
       console.error("Could not read Joydash discreet page state:", error);
+      try {
+        port.postMessage({
+          type: "joydash:page-state-error",
+          message: error.message
+        });
+      } catch (postError) {
+        console.error("Could not report the Joydash page-state error:", postError);
+      }
     });
     port.onMessage.addListener((message) => {
+      if (message?.type === "joydash:activity") {
+        recordUserActivity();
+        return;
+      }
+      if (message?.type === "joydash:media-state") {
+        updateMediaPlayback(port, message.playing === true);
+        return;
+      }
       if (message?.type === "joydash:refresh-fullscreen-state") {
         updateHomeButtonPortFullscreenState(port);
         return;
@@ -328,6 +608,10 @@ browser.runtime.onConnect.addListener((port) => {
     port.onDisconnect.addListener(() => {
       homeButtonPorts.delete(port);
       homeButtonPortFullscreenStates.delete(port);
+      if (mediaPlayingPorts.delete(port)) {
+        lastUserActivityAt = Date.now();
+        scheduleAutoCover();
+      }
     });
     return;
   }
@@ -344,9 +628,21 @@ browser.runtime.onConnect.addListener((port) => {
   }
   ports.add(port);
   dashboardPagePorts.add(port);
+  recordUserActivity();
   updateDashboardPagePortFullscreenState(port);
+  port.onMessage.addListener((message) => {
+    if (message?.type === "joydash:activity") {
+      recordUserActivity();
+    } else if (message?.type === "joydash:media-state") {
+      updateMediaPlayback(port, message.playing === true);
+    }
+  });
   port.onDisconnect.addListener(() => {
     dashboardPagePorts.delete(port);
+    if (mediaPlayingPorts.delete(port)) {
+      lastUserActivityAt = Date.now();
+      scheduleAutoCover();
+    }
     const connectedPorts = dashboardHomeTabs.get(tabId);
     connectedPorts?.delete(port);
     if (connectedPorts?.size === 0) {
@@ -356,12 +652,49 @@ browser.runtime.onConnect.addListener((port) => {
 });
 if (browser.windows.onBoundsChanged) {
   browser.windows.onBoundsChanged.addListener((browserWindow) => {
+    updateLastFocusedWindowState(browserWindow);
+    if (browserWindow.state === "minimized" &&
+        browserWindow.id === lastFocusedWindowId) {
+      firefoxIsBackgrounded = true;
+      scheduleAutomaticTabMuteUpdate();
+      scheduleAutoCover();
+      coverWhenFirefoxIsBackgrounded().catch((error) => {
+        console.error("Could not cover Joydash after Firefox was minimized:", error);
+      });
+    }
+    scheduleAutoCover();
     for (const port of homeButtonPorts) {
       updateHomeButtonPortFullscreenState(port, browserWindow);
     }
     for (const port of dashboardPagePorts) {
       updateDashboardPagePortFullscreenState(port, browserWindow);
     }
+  });
+}
+if (browser.windows.onFocusChanged) {
+  browser.windows.onFocusChanged.addListener((windowId) => {
+    if (windowId === browser.windows.WINDOW_ID_NONE) {
+      firefoxIsBackgrounded = true;
+      scheduleAutomaticTabMuteUpdate();
+      scheduleAutoCover();
+      coverWhenFirefoxIsBackgrounded().catch((error) => {
+        console.error("Could not cover Joydash after Firefox lost focus:", error);
+      });
+      return;
+    }
+    firefoxIsBackgrounded = false;
+    lastUserActivityAt = Date.now();
+    scheduleAutomaticTabMuteUpdate();
+    scheduleAutoCover();
+    rememberFocusedWindow(windowId);
+  });
+  browser.windows.getLastFocused().then((browserWindow) => {
+    if (lastFocusedWindowId === null && typeof browserWindow.id === "number") {
+      rememberFocusedWindow(browserWindow.id);
+      updateLastFocusedWindowState(browserWindow);
+    }
+  }).catch((error) => {
+    console.error("Could not check the last focused Firefox window:", error);
   });
 }
 browser.runtime.onMessage.addListener((message, sender) => {
